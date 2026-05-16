@@ -1,0 +1,140 @@
+-- allium: 3
+-- briclj.allium
+
+-- Scope: Graph construction and serial execution rules for Briclj.
+-- Includes: FileSets, Tasks, Actions, Graph validation, and Execution states.
+-- Excludes: CLI parsing, logging formats, stdout/stderr streaming details, deferred features.
+
+given {
+    build_file: BuildFile
+}
+
+entity BuildFile {
+    file_sets: Set<FileSet>
+    tasks: Set<Task>
+}
+
+entity FileSet {
+    name: String
+}
+
+-- Represents the abstract operation of two FileSets intersecting at runtime/resolution.
+entity FileSetIntersection {
+    a: FileSet
+    b: FileSet
+}
+
+entity Action {
+    kind: ArgvVector | ShellString
+}
+
+variant ArgvVector : Action {
+    -- In practice, elements can be Strings or FileSet references.
+    elements: List<String> 
+}
+
+variant ShellString : Action {
+    command: String
+}
+
+entity Task {
+    name: String
+    inputs: FileSet?
+    outputs: FileSet?
+    action: Action
+    run_if_empty: Boolean
+    
+    -- Dependency derived from FileSet intersections.
+    -- A task depends on another if its input FileSet intersects with the other's output FileSet.
+    dependencies: build_file.tasks where outputs != null and inputs != null and 
+                  (exists FileSetIntersection where a = inputs and b = outputs or 
+                                                  a = outputs and b = inputs)
+}
+
+-- Explicit boundary for files that must exist on disk before execution
+-- Represents an input that intersects no task's output FileSet.
+entity SourceFile {
+    path: String
+    belongs_to: FileSet
+}
+
+invariant UniqueFileSetNames {
+    for fs1 in build_file.file_sets:
+        for fs2 in build_file.file_sets:
+            fs1 = fs2 or fs1.name != fs2.name
+}
+
+invariant UniqueTaskNames {
+    for t1 in build_file.tasks:
+        for t2 in build_file.tasks:
+            t1 = t2 or t1.name != t2.name
+}
+
+invariant NoOutputConflicts {
+    for t1 in build_file.tasks:
+        for t2 in build_file.tasks:
+            t1 = t2 or t1.outputs = null or t2.outputs = null or 
+            not (exists FileSetIntersection where a = t1.outputs and b = t2.outputs or
+                                                  a = t2.outputs and b = t1.outputs)
+}
+
+-- 
+-- Execution State
+--
+
+entity TaskExecution {
+    task: Task
+    status: pending | running | successful | failed | skipped | aborted
+    
+    -- True if this task was reached via DFS from the CLI target.
+    in_execution_set: Boolean
+}
+
+--
+-- Execution Rules
+--
+
+rule SkipEmptyTask {
+    when: execution: TaskExecution.status becomes pending
+    requires: execution.in_execution_set = true
+    requires: execution.task.inputs != null
+    -- Abstractly, the inputs resolved to zero files
+    -- requires: execution.task.inputs.resolved_files.count = 0
+    requires: execution.task.run_if_empty = false
+    
+    ensures: execution.status = skipped
+}
+
+rule ExecuteTask {
+    when: execution: TaskExecution.status becomes pending
+    requires: execution.in_execution_set = true
+    
+    -- This models the topological sort requirement: 
+    -- We can only run if all dependencies in the execution set are finished successfully or skipped.
+    requires: 
+        for dep in execution.task.dependencies:
+            exists TaskExecution where task = dep and (status = successful or status = skipped)
+            
+    ensures: execution.status = running
+}
+
+-- In an actual run, external OS events trigger these transitions.
+rule TaskSucceeds {
+    when: ExternalProcessSucceeds(execution)
+    requires: execution.status = running
+    ensures: execution.status = successful
+}
+
+rule TaskFails {
+    when: ExternalProcessFails(execution)
+    requires: execution.status = running
+    ensures: execution.status = failed
+}
+
+rule StopTheWorldOnFailure {
+    when: failed_execution: TaskExecution.status becomes failed
+    
+    ensures:
+        for exec in TaskExecution where status = pending:
+            exec.status = aborted
+}
